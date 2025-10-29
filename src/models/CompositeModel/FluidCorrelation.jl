@@ -1,25 +1,28 @@
 """
-    FluidCorrelation{V,L,Sat,Cp} <: RestrictedEquilibriaModel
+    FluidCorrelation{V,L,Sat,Cp,HVap} <: RestrictedEquilibriaModel
 
 Wrapper struct to signal that a `CompositeModel` uses correlations for calculation of saturation points, vapour and liquid phase volumes.
 """
-struct FluidCorrelation{V,L,Sat,Cp} <: RestrictedEquilibriaModel
+struct FluidCorrelation{V,L,Sat,Cp,HVap} <: RestrictedEquilibriaModel
     components::Vector{String}
     gas::V
     liquid::L
     saturation::Sat
     liquid_cp::Cp
+    hvap::HVap
 end
 
 function FluidCorrelation(_components;
                             gas_volume = nothing,
                             liquid_volume = nothing,
                             saturation = nothing,
-                            liquid_cp = nothing
+                            liquid_cp = nothing,
+                            hvap = nothing
                             ,gas_volume_userlocations = String[],
                             liquid_volume_userlocations = String[],
                             saturation_userlocations = String[],
                             liquid_cp_userlocations = String[],
+                            hvap_userlocations = String[],
                             verbose = false,
                             liquid_reference_state = :ntp) #=Coolprop uses this reference=#
 
@@ -48,8 +51,14 @@ function FluidCorrelation(_components;
         init_cp = nothing
     end
 
+    if hvap != nothing
+        init_hvap = init_model(hvap,components,hvap_userlocations,verbose)
+    else
+        init_hvap = nothing
+    end
 
-    model = FluidCorrelation(components,init_gas,init_liquid,init_sat,init_cp)
+
+    model = FluidCorrelation(components,init_gas,init_liquid,init_sat,init_cp,init_hvap)
     return model
 end
 
@@ -61,6 +70,7 @@ function Base.show(io::IO,mime::MIME"text/plain",model::FluidCorrelation)
     model.liquid !== nothing && print(io,'\n',"Liquid Model: ",model.liquid)
     model.saturation !== nothing && print(io,'\n',"Saturation Model: ",model.saturation)
     model.liquid_cp !== nothing && print(io,'\n',"Liquid Caloric Model: ",model.liquid_cp)
+    model.hvap !== nothing && print(io,'\n',"Enthalpy of Vaporization Model: ",model.hvap)
 end
 
 reference_state(model::FluidCorrelation) = reference_state(model.gas)
@@ -101,8 +111,23 @@ function PT_property(model::FluidCorrelation,p,T,z,phase,threaded,vol0,f::F,USEP
     end
 
     if is_liquid(phase)
-        #for bulk properties that arent volume, the liquid_cp model contains a valid helmholtz model
-        return PT_property(model.liquid_cp,p,T,z,phase,threaded,vol0,f,USEP)
+        # For liquid phase: use liquid_cp for caloric properties (enthalpy, entropy, etc.)
+        # and liquid model for volume properties
+        if f === VT_enthalpy
+            # Caloric property - use liquid_cp model if available
+            if model.liquid_cp !== nothing || model.gas !== nothing || model.hvap !== nothing
+                return enthalpy(model, p, T, z)
+            else
+                throw(error("No model available for caloric property $f in liquid phase for FluidCorrelation"))
+            end
+        else
+            # Volume or other property - use liquid model
+            if model.liquid !== nothing
+                return PT_property(model.liquid, p, T, z, phase, threaded, vol0, f, USEP)
+            else
+                throw(error("No liquid volume model available for FluidCorrelation"))
+            end
+        end
     elseif is_vapour(phase)
         return PT_property(model.gas,p,T,z,phase,threaded,vol0,f,USEP)
     else
@@ -183,6 +208,35 @@ function volume_impl(model::FluidCorrelation, p, T, z, phase, threaded, vol0)
             return nan
         end
     end
+end
+
+# Enthalpy of vaporization for FluidCorrelation
+function enthalpy_vap(model::FluidCorrelation, T, z=SA[1.0])
+    if model.hvap !== nothing
+        return enthalpy_vap(model.hvap, T, z)
+    else
+        throw(error("No enthalpy of vaporization model available in FluidCorrelation"))
+    end
+end
+
+# Enthalpy for FluidCorrelation with formation reference and hvap correction
+function enthalpy(model::FluidCorrelation, p, T, z=SA[1.0]; phase=:liquid, threaded=true, vol0=nothing)
+    
+# Reference state is gas model
+    if model.gas !== nothing && model.hvap !== nothing
+        h = enthalpy(model.gas, p, T, z; phase=:vapor, threaded=threaded, vol0=vol0)
+        ΔH_vap_ref = enthalpy_vap(model.hvap, T, z)
+        H_cp = h - ΔH_vap_ref
+    end
+
+# Reference state is liquid_cp model
+    if model.liquid_cp !== nothing
+        h = enthalpy(model.liquid_cp, p, T, z; phase=:liquid, threaded=threaded, vol0=vol0)
+        H_cp = h
+    end
+    
+    return H_cp
+        
 end
 
 function init_preferred_method(method::typeof(saturation_pressure),model::FluidCorrelation,kwargs)

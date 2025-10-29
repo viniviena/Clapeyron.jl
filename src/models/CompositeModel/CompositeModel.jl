@@ -107,6 +107,8 @@ include("GenericAncEvaluator.jl")
 include("SolidModel/IAPWS06.jl")
 include("SaturationModel/SaturationModel.jl")
 include("LiquidVolumeModel/LiquidVolumeModel.jl")
+include("LiquidCpModel/LiquidCpModel.jl")
+include("HVapModel/HVapModel.jl")
 include("SolidModel/SolidModel.jl")
 include("PolExpVapour.jl")
 
@@ -171,6 +173,8 @@ function CompositeModel(components ;
     saturation = nothing,
     melting = nothing,
     sublimation = nothing,
+    liquid_cp = nothing,
+    hvap = nothing,
     gas_userlocations = String[],
     liquid_userlocations = String[],
     fluid_userlocations = String[],
@@ -178,6 +182,8 @@ function CompositeModel(components ;
     saturation_userlocations = String[],
     melting_userlocations = String[],
     sublimation_userlocations = String[],
+    liquid_cp_userlocations = String[],
+    hvap_userlocations = String[],
     verbose = false,
     reference_state = nothing)
 
@@ -193,7 +199,7 @@ function CompositeModel(components ;
     end
 
     _fluid = init_model(fluid,components,fluid_userlocations,verbose)
-    if _fluid isa EoSModel && liquid == gas == saturation == nothing
+    if _fluid isa EoSModel && liquid == gas == saturation == liquid_cp == hvap == nothing
         #case 1: fluid isa EoSModel. no other model is specified
         if !(_fluid isa ActivityModel)
             init_fluid = _fluid
@@ -202,10 +208,18 @@ function CompositeModel(components ;
         end
     elseif fluid == nothing && !isnothing(liquid) && !isnothing(gas) && !isnothing(saturation)
         #case 2: fluid not specified, V,L,sat specified, use FluidCorrelation struct
+        #liquid_cp and hvap are optional for this case
         init_gas = init_model(gas,components,gas_userlocations,verbose)
         init_liquid = init_model(liquid,components,liquid_userlocations,verbose)
         init_sat = init_model(saturation,components,saturation_userlocations,verbose)
-        init_fluid = FluidCorrelation(_components,init_gas,init_liquid,init_sat,nothing)
+        init_cp = init_model(liquid_cp,components,liquid_cp_userlocations,verbose)
+        init_hvap = init_model(hvap,components,hvap_userlocations,verbose)
+        init_fluid = FluidCorrelation(_components;
+                                    gas_volume = init_gas,
+                                    liquid_volume = init_liquid,
+                                    saturation = init_sat,
+                                    liquid_cp = init_cp,
+                                    hvap = init_hvap)
     elseif !isnothing(_fluid) && !isnothing(liquid) && (gas == saturation == nothing)
         #case 3: liquid activity and a model for the fluid.
         init_liquid = init_model_act(liquid,components,liquid_userlocations,verbose)
@@ -221,7 +235,12 @@ function CompositeModel(components ;
             #case 3.b, one alternative is to leave this as an error.
             init_gas = _fluid
             init_sat = _fluid
-            init_fluid = FluidCorrelation(_components,init_gas,init_liquid,init_sat,nothing)
+            init_fluid = FluidCorrelation(_components;
+                                        gas_volume = init_gas,
+                                        liquid_volume = init_liquid,
+                                        saturation = init_sat,
+                                        liquid_cp = nothing,
+                                        hvap = nothing)
         end
     elseif !isnothing(liquid) && (fluid == gas == saturation == nothing)
     #legacy case, maybe we are constructing an activity that has a puremodel
@@ -341,6 +360,7 @@ function Base.show(io::IO,mime::MIME"text/plain",model::CompositeModel)
             fluid.gas !== nothing && print(io,'\n',"Gas Model: ",typeof(fluid.gas))
             fluid.liquid !== nothing && print(io,'\n',"Liquid Model: ",typeof(fluid.liquid))
             fluid.saturation !== nothing && print(io,'\n',"Saturation Model: ",typeof(fluid.saturation))
+            fluid.liquid_cp !== nothing && print(io,'\n',"Liquid Heat Capacity Model: ",typeof(fluid.liquid_cp))
         else
             fluid !== nothing && print(io,'\n',"Fluid Model: ",fluid)
         end
@@ -385,7 +405,13 @@ end
 
 #dispatcher for bulk properties
 function PT_property(model::CompositeModel,p,T,z,phase,threaded,vol0,f::F,USEP::Val{UseP}) where {F,UseP}
-    
+
+    # Special handling for enthalpy with GammaPhi + FluidCorrelation
+    # Must check this before early returns
+    if f === VT_enthalpy && model.fluid isa GammaPhi && model.fluid.fluid.model isa FluidCorrelation && (is_liquid(phase) || is_vapour(phase))
+        return enthalpy(model.fluid, p, T, z; phase=phase, threaded=threaded, vol0=vol0)
+    end
+
     if model.solid === nothing
         return PT_property(model.fluid,p,T,z,phase,threaded,vol0,f,USEP)
     end
@@ -414,6 +440,16 @@ function activity_coefficient(model::CompositeModel,p,T,z=SA[1.];
                             threaded=true,
                             vol0=nothing)
     return activity_coefficient(model.fluid,p,T,z;μ_ref,reference,phase,threaded,vol0)
+end
+
+# Enthalpy of vaporization for CompositeModel
+# Delegates to the fluid model's hvap correlation if available
+function enthalpy_vap(model::CompositeModel, T, z=SA[1.0])
+    if model.fluid !== nothing
+        return enthalpy_vap(model.fluid, T, z)
+    else
+        throw(error("No fluid model available in CompositeModel for enthalpy_vap calculation"))
+    end
 end
 
 reference_chemical_potential_type(model::CompositeModel) = reference_chemical_potential_type(model.fluid)

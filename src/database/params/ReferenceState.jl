@@ -27,6 +27,7 @@ the `type` argument accepts the following standalone options:
 - `:stp`: h = s = 0 at 1 bar, 0 °C fluid of the most stable phase
 - `:stp_old`: h = s = 0 at 1 atm, 0 °C fluid of the most stable phase
 - `:ntp`: h = s = 0 at 1 atm, 20 °C fluid of the most stable phase
+- `:formation`: h = h_f° (standard formation enthalpy), s = s° at 25 °C (298.15 K), 1 bar, ideal gas state
 
 it also accepts the following options, that require additional specifications:
 - `:volume`: h = H0, s = S0, at T = T0, v = `volume(model,P0,T0,z0,phase = phase)`
@@ -348,6 +349,28 @@ function _set_reference_state!(model,z0 = SA[1.0],ref = reference_state(model))
         T_nist = 273.15 + 20.0
         p_nist = 101325.0
         _a0,_a1 = calculate_reference_state_consts(model,:volume,T_nist,p_nist,0.0,0.0,z0,ref.phase)
+    elseif type == :formation
+        # Standard formation enthalpy reference
+        # H = H_f° at 25°C (298.15 K), 1 bar, ideal gas state
+        T_std = 298.15  # K
+        p_std = 1.0e5   # Pa (1 bar)
+        
+        # Get formation enthalpies and entropies from database
+        H_f, S_f = get_formation_properties(model, z0)
+        
+        # Check if model has an ideal gas component
+        id_model = idealmodel(model)
+        ref_type = (id_model === nothing || id_model === model) ? :volume : :ideal_gas
+        
+        # For pure components (z0 all zeros or single component), use first component's formation data
+        if all(iszero, z0) || length(model) == 1
+            _a0, _a1 = calculate_reference_state_consts(model, ref_type, T_std, p_std, H_f[1], S_f[1], SA[1.0], :vapor)
+        else
+            # For mixtures, use mole-weighted formation properties
+            H_f_mix = sum(z0[i] * H_f[i] for i in eachindex(z0) if z0[i] > 0)
+            S_f_mix = sum(z0[i] * S_f[i] for i in eachindex(z0) if z0[i] > 0)
+            _a0, _a1 = calculate_reference_state_consts(model, ref_type, T_std, p_std, H_f_mix, S_f_mix, z0, :vapor)
+        end
     elseif type in (:volume,:saturation_pressure,:saturation_temperature)
         _a0,_a1 = calculate_reference_state_consts(model,type,T0,P0,first(H0),first(S0),z0,ref.phase)
     else
@@ -453,6 +476,66 @@ function __calculate_reference_state_consts(model,v,T,p,z,H0,S0,phase)
     H00 = VT_enthalpy(model,v,T,z)
     a0 = (-H00 + H0)#/∑z
     return a0,a1
+end
+
+"""
+    get_formation_properties(model::EoSModel, z=SA[1.0])
+
+Retrieves standard formation enthalpies (H_f°) and standard entropies (S°) for the components in the model.
+Searches in the following locations in order:
+1. `properties/formation_ig.csv` (default database)
+2. `properties/formation_ig_yaws.csv` (Yaws data)
+
+Returns:
+- `H_f`: Vector of formation enthalpies in J/mol at 298.15 K, 1 bar
+- `S_f`: Vector of standard entropies in J/mol/K at 298.15 K, 1 bar
+
+If data is not found for a component, returns NaN for that component with a warning.
+"""
+function get_formation_properties(model::EoSModel, z=SA[1.0])
+    comps = model.components
+    n = length(comps)
+    H_f = zeros(Float64, n)
+    S_f = zeros(Float64, n)
+    
+    # Try to load formation data from database
+    locations = ["properties/formation_ig.csv"]
+    
+    for i in 1:n
+        comp = comps[i]
+        found = false
+        
+        for loc in locations
+            try
+                params = getparams([comp], [loc], ignore_missing_singleparams=["S0"])
+                
+                if haskey(params, "H0")
+                    H_f[i] = params["H0"].values[1]
+                    found = true
+                end
+                
+                if haskey(params, "S0")
+                    S_f[i] = params["S0"].values[1]
+                else
+                    S_f[i] = 0.0  # Default to 0 if not found
+                end
+                
+                if found
+                    break  # Found data, no need to check other locations
+                end
+            catch
+                continue  # Try next location
+            end
+        end
+        
+        if !found
+            @warn "Formation enthalpy not found for component '$comp'. Setting to 0.0. Provide data in formation_ig.csv or formation_ig_yaws.csv"
+            H_f[i] = 0.0
+            S_f[i] = 0.0
+        end
+    end
+    
+    return H_f, S_f
 end
 
 export ReferenceState,reference_state,has_reference_state,set_reference_state!

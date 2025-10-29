@@ -79,6 +79,32 @@ end
 #=
 some equations require more delicate handling. the general case only works for extensive properties.
 =#
+
+# Enthalpy overload for GammaPhi with FluidCorrelation
+# This method has higher specificity than the generic enthalpy(::EoSModel, ...) in pT.jl
+function enthalpy(model::GammaPhi, p, T, z=SA[1.0]; phase=:liquid, threaded=true, vol0=nothing)
+    # Check if the fluid is a FluidCorrelation
+    fluid_model = model.fluid.model
+    if fluid_model isa FluidCorrelation
+        if is_liquid(phase) || is_unknown(phase)
+            # Get ideal liquid enthalpy from FluidCorrelation
+            H_ideal = enthalpy(fluid_model, p, T, z; phase=:liquid, threaded=threaded, vol0=vol0)
+
+            # Add excess enthalpy from activity model
+            H_excess = excess(model.activity, p, T, z, enthalpy)
+
+            return H_ideal + H_excess
+        else
+            # For vapor phase, use normal dispatch through the fluid model
+            return enthalpy(fluid_model.gas, p, T, z; phase=phase, threaded=threaded, vol0=vol0)
+        end
+    else
+        # For non-FluidCorrelation fluids, use the standard PT_property path
+        return PT_property(model,p,T,z,phase,threaded,vol0,VT_enthalpy)
+    end
+end
+
+
 function PT_property_gammaphi(model::GammaPhi,p,T,z,f::F,USEP) where F
     ∑z = sum(z)
     z1 = SA[∑z]
@@ -184,6 +210,8 @@ function PT_property_gammaphi(model::GammaPhi,p,T,z,::typeof(VT_joule_thomson_co
     ∂²A∂T² = d²A[2,2]
     return -(∂²A∂V∂T - ∂²A∂V²*((T*∂²A∂T² + V*∂²A∂V∂T) / (T*∂²A∂V∂T + V*∂²A∂V²)))^-1
 end
+
+
 
 function PT_property(model::GammaPhi,p,T,z,phase,threaded,vol0,f::F,USEP::Val{UseP}) where {F,UseP}
     if phase == :stable
